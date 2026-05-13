@@ -1283,6 +1283,73 @@ LLM prompt 应要求：
 - `answer_correction_rate`：因 memory 错误导致重答/返工比例。
 - `evidence_fetch_rate`：需要下钻 raw evidence 的比例。
 
+### 6.4 Precision / Performance / Token 使用横向对比
+
+这一节把前面提到的项目放到同一张工程决策表里。需要先说明口径：
+
+- **Precision** 不是单纯 Recall@K，而是“取回来的 memory 是否相关、是否仍然有效、是否能追溯到证据、是否会把旧结论误当成当前事实”。对 agent memory 来说，stale fact 和 unsupported summary 比漏召回更危险。
+- **Performance** 分成三段：写入/ingest 延迟、后台维护成本、查询/组装上下文延迟。很多项目把高成本放到后台 indexing，所以 query 看起来快，但 daily/session build 仍要付费。
+- **Token 使用** 也分成两类：前台 prompt 注入 token，以及后台 extraction/summarization/ranking 的 LLM token。只看“最终注入了多少 token”会低估 GraphRAG、RAPTOR、agentmemory 这类系统的构建成本。
+- 表中 **[公开指标]** 表示项目 README、paper 或官方文章直接给出的数字；**[架构推断]** 表示基于其数据模型和检索路径对 THTG 场景的工程判断，不能当作该项目的 benchmark 声明。
+
+| 项目 | Precision / faithfulness | Performance / latency | Token 使用方式 | 公开指标或可引用结论 | 对 THTG 的含义 |
+|---|---|---|---|---|---|
+| Graphiti/Zep | **高，尤其适合动态事实。** Episode provenance、bi-temporal fact、automatic invalidation 能降低“旧事实继续污染当前回答”的概率；缺点是 topic 可读性不如树。 | **增量写入优于 batch KG。** README 强调不需要完整重算 graph，查询通常是 sub-second；但 ingest 仍依赖 LLM structured extraction、embedding、graph DB/full-text index。 | Query token 可以很低，因为返回 structured fact/context；写入端 token 主要消耗在 episode → entity/fact extraction 和 entity summary 更新。 | [公开指标] Graphiti README 称 hybrid semantic+keyword+graph retrieval、explicit bi-temporal tracking、typically sub-second query latency。[1][3] | THTG 应吸收 temporal validity、supersedes、provenance 字段；不要只做“日期摘要”，否则 precision 会被 stale memory 拉低。 |
+| Microsoft GraphRAG | **global question precision 强。** Community reports 适合跨文档/跨主题 synthesis；local search 更适合实体级 precision。风险是 report summary 若无 evidence drilldown 会产生 faithfulness gap。 | **indexing 成本高、query 可能重。** Batch entity extraction、relationship extraction、community detection、report generation 都贵；dynamic community selection 可以降低 global search 的 map-reduce 成本。 | Token 主要花在 indexing summaries 和 global search map-reduce；dynamic search 通过 rating/pruning 减少要喂给生成模型的 community reports。 | [公开指标] Microsoft Research 的 dynamic community selection 在 AP News 50 个 global questions 上，与 static global search 质量相近，并报告 level 1 平均 token cost 降低 77%。[4][5][6] | 不适合作为 daily agent memory 的默认热路径；适合周期性 weekly/monthly global report 或“跨项目总览”层。 |
+| RAPTOR | **中高，适合多跳摘要问题。** Tree summaries 能在高层保留全局语义，复杂 QA 上优于 flat chunks；风险是 summary node 若没有 raw span，会把压缩错误放大。 | **batch 构树成本中高。** Chunk embedding、clustering、recursive summarization 都是离线成本；query 可在多层树中检索，成本相对可控。增量更新弱。 | 用后台 summarization token 换取前台少读 raw chunk；越高层越省 prompt token，但越需要 evidence fallback。 | [公开指标] RAPTOR paper 报告 GPT-4 + RAPTOR 在 QuALITY benchmark 上比此前最好结果高 20% absolute accuracy。[7][8][9] | THTG 的 topic tree 可以借鉴 RAPTOR，但每个 summary node 必须保存 source_spans 和 confidence；否则 precision 会输给 PageIndex-style evidence fetch。 |
+| PageIndex | **高 evidence precision。** 它先暴露 TOC/tree，再用 LLM tree search 下钻到 page/line，减少 vector similarity “看起来相关但答非所问”的风险；缺 temporal/conflict 语义。 | **查询无需 vector DB，但依赖多步 tool/LLM traversal。** Index build 会用 LLM 构造/校验结构；query 先读小结构，再取精确页面，适合长文档。 | 最核心优势是 **structure-first, content-later**：先消耗少量结构 token，只有命中后才取页面/段落原文。 | [公开指标] README 称 PageIndex powering 的 Mafin 2.5 在 FinanceBench 达到 98.7% accuracy。[26][27][28][29][30] | THTG 查询默认应 PageIndex 化：先给 day/topic tree，再按需 fetch evidence leaf；这是 token efficiency 和 explainability 的最佳 MVP 路径。 |
+| A-MEM | **中高但依赖 link quality。** Agentic note evolution 和 linked memory 能提升 related-context precision；但自动 link/tag 容易形成“毛球图”，弱边过多会降低 Precision@K。 | **写入成本随历史规模增长。** 每条 memory add/update 都可能触发 link discovery、note evolution 和反思；需要 candidate prefilter。 | 后台 LLM token 用在 memory note 生成、关联、更新；前台 retrieval 可只带少量 linked notes，但要限制 expansion。 | [公开结论] A-MEM paper/代码强调 agentic memory update、dynamic linking、memory evolution，而不是静态 append-only notes。[10][11][12] | THTG 可以吸收“可演化 topic note”和 semantic links，但必须设置 edge budget、decay、candidate sampling，避免 precision 被过多 weak related_to 稀释。 |
+| Mem0 | **高于 naive/full-context memory baseline。** Base memory extraction + graph memory 能覆盖 single-hop、temporal、multi-hop、open-domain；但平台抽象较高，细粒度 evidence/fact invalidation 需要额外设计。 | **公开指标很强。** 它把常用 memory 放进可检索层，避免每次塞 full context；但真实写入延迟取决于 extraction、ranking、向量/图存储。 | 目标是用 persistent memory 替代 full-context stuffing；token savings 主要来自“只取相关 memory item”，而不是把所有对话重摘要。 | [公开指标] Mem0 paper 报告相对 OpenAI memory 的 LLM-as-a-Judge 指标 +26%，graph memory 比 base overall score 约 +2%，相对 full-context p95 latency 低 91%，token cost 节省超过 90%。[13][14][15] | Mem0 证明 memory layer 的 ROI 可以用 accuracy/latency/token 同时衡量；THTG 评估也应同时报告这三类指标。 |
+| agentmemory | **很接近 coding-agent 场景。** RawObservation → CompressedObservation → Memory，再叠加 BM25/vector/graph RRF 和 temporal graph；BM25 fallback 对 code/path/exact strings 很重要。 | **前台 hook 写入轻，后台压缩/合并重。** SQLite/local embedding 降低基础设施延迟；session-end consolidation 适合把贵任务移出 hot path。全量 hook 需要隐私和存储治理。 | README 的核心模式是 compact-first：下一次 session 注入相关 compressed context，而不是把 CLAUDE.md/MEMORY.md 不断增长；也支持 token budgeted injection。 | [公开指标] README 报告 LongMemEval-S R@5 95.2%、R@10 98.6%、MRR 88.2%；token 表称 agentmemory 约 170K tokens/year、约 1,900 tokens/session，并标注 92% fewer tokens。[31][32][33][34][35][36][37][38][39][40] | THTG 应直接吸收 hook capture、4-tier consolidation、BM25+vector+graph、temporal graph、token budget injection；再补上用户想要的 day/topic tree 可读导航。 |
+| LangMem/LangGraph | **取决于应用 schema。** semantic/episodic/procedural taxonomy 清晰，但不自动保证 graph precision；如果 extraction prompt 太宽，会牺牲 precision 换 recall。 | **可控。** 可选择 hot path 写入或 background 写入；LangGraph persistence/checkpointer 让 agent state 恢复快，但 memory search 质量取决于 store/index。 | Token 花在 memory extraction/update prompt 和 runtime retrieved memories；优势是 developer 可以精确控制 namespace、filter、更新时机。 | [公开结论] LangMem docs 把 long-term memory 分成 semantic、episodic、procedural，并讨论 hot path vs background memory formation。[16][17][18] | THTG 的 schema/taxonomy 可以借鉴 LangMem；但必须另加 tree/edge/evidence 层，否则只是“有分类的 memory store”。 |
+| Letta/MemGPT | **core memory precision 高，archival memory recall 高。** Always-visible memory blocks 对身份、偏好、当前约束很准；archival search 适合长尾，但 self-editing block 可能悄悄腐化。 | **核心块查询最快但占上下文。** Archival memory 通过工具检索会增加 agent step/latency；context hierarchy 清晰，适合预算治理。 | 典型 token 策略是 core memory 常驻、archival memory 按需 search/fetch；把“必须永远可见”和“可检索”分层。 | [公开结论] Letta docs 明确 memory blocks、archival memory、context hierarchy、MemGPT architecture。[19][20][21][22] | THTG 应有一小块 pinned invariant/procedural memory，不要所有内容都走 day tree；但 pinned 区必须有审计和衰减，防止 stale rule 常驻。 |
+| LightRAG | **中高，强调 high/low dual-level retrieval。** 结合实体/关系/文本单元，既能取局部细节，也能取全局关系；但不是专门为 agent temporal memory 设计。 | **比重型 GraphRAG 更轻。** Paper 强调 simple/fast 和 incremental update；实际性能取决于 LLM extraction、embedding、graph index。 | 通过 dual-level retrieval 减少不必要上下文；但 build/update 仍要为 entity/relation extraction 支付 token。 | [公开结论] LightRAG paper abstract 强调 retrieval accuracy 和 efficiency 相比既有方法提升，并支持快速新数据整合。[23][24][25] | 可作为 THTG 的 lightweight graph-RAG baseline；但需要补 temporal validity、session/task schema 和 source-backed topic tree。 |
+
+#### 6.4.1 三个维度下的设计排序
+
+**Precision 优先时**，THTG 不应追求“边越多越好”，而应组合三种机制：
+
+1. **Graphiti-style temporal truth**：`valid_from`、`valid_to`、`supersedes`、`source_episode_id`，解决旧事实污染。
+2. **PageIndex-style evidence fetch**：topic summary 只做导航，最终回答尽量能下钻到 raw turn / file / test output。
+3. **agentmemory-style exact retrieval fallback**：BM25 或 trigram 对文件路径、错误字符串、issue id、commit hash 比纯 vector 更准。
+
+**Performance 优先时**，把成本从 hot path 移到后台，但不要让后台任务不可控：
+
+1. hot path 只记录 raw observation + metadata + cheap fingerprints；
+2. session/day end 再做 compression、topic induction、edge candidate generation；
+3. cross-day linking 只对 top-K salient topics 做 candidate search，禁止全量 pairwise；
+4. weekly/global report 可以借 GraphRAG，但 daily resume 不应依赖 GraphRAG 全量 batch rebuild。
+
+**Token 优先时**，最优路径不是“更短总结”，而是“更少无关 memory 进入 prompt”：
+
+1. prompt 默认只放 pinned invariants + current task summary + top topic summaries；
+2. high-level index 命中后才展开 subtopic；
+3. 只有当回答需要 proof、debug 复盘或冲突判定时才 fetch EvidenceLeaf；
+4. 每条 retrieved memory 标注 `why_selected`，让后续 evaluator 可以统计 useless memory rate；
+5. 把 background LLM token 单独记账，避免把 token 成本藏到 indexing 阶段。
+
+#### 6.4.2 对 THTG MVP 的修正建议
+
+基于上表，THTG MVP 不建议直接实现“完整 temporal KG + GraphRAG + 递归树 + 全自动 linking”的大系统。更稳的顺序是：
+
+1. **PageIndex-style tree-first retrieval 作为默认查询路径**：day/topic/subtopic 只是导航索引，raw evidence 不默认进 prompt。
+2. **agentmemory-style hook capture + compact-first retrieval 作为 coding-agent 生命周期入口**：自动捕获 user instruction、tool result、test output、file path、blocker、decision，而不是靠人工写 MEMORY.md。
+3. **Graphiti-style temporal validity 作为 precision 保险丝**：任何 decision/constraint/procedure 都必须能被 supersede，并保留旧版本证据。
+4. **LightRAG/Mem0-style lightweight hybrid retrieval 作为辅助 ranking**：BM25/vector/graph 都可以参与排序，但最终必须被 tree/evidence 约束。
+5. **暂缓 full pairwise edges 与全量 GraphRAG report**：它们会同时拉高 write latency、edge noise、background token；先做 top-K edge candidates 和 weekly report。
+
+因此，THTG 的核心胜负手不是“memory graph 是否足够复杂”，而是能否在 **precision、performance、token** 三者之间形成闭环指标：
+
+```text
+memory_write_cost = hot_path_observation_ms + background_llm_tokens + index_update_ms
+retrieval_precision = relevant_selected_memories / selected_memories
+faithfulness_rate = answers_with_source_supported_claims / answers_with_memory_claims
+stale_pollution_rate = answers_using_superseded_memory / memory_using_answers
+token_efficiency = useful_memory_tokens / retrieved_memory_tokens
+end_to_end_roi = task_success_delta / (latency_delta + token_cost_delta + maintenance_cost)
+```
+
+
 ---
 
 ## 7. 评估方法
@@ -1509,14 +1576,14 @@ LLM prompt 应要求：
 
 如果要落地，最小可行版本应该先实现：
 
-- daily raw archive；
-- daily high-level topic tree；
-- source-backed topic summaries；
-- cross-day top-K topic linking；
-- retrieval context assembly；
-- token/latency/recall evaluation。
+- **agentmemory-style hook capture**：自动记录 user instruction、tool result、test output、artifact path、blocker、decision；
+- **daily raw archive + high-level topic tree**：日期做物理 index，topic 做可读导航；
+- **PageIndex-style evidence fetch**：summary 默认不带全文，命中后按 source span 下钻；
+- **Graphiti-style temporal validity**：decision/procedure/constraint 支持 supersede 和 stale warning；
+- **cross-day top-K topic linking**：只连候选强边，避免 full pairwise hairball；
+- **precision/performance/token dashboard**：同时看 Precision@K、faithfulness、p95 retrieval latency、background LLM tokens、retrieved token efficiency。
 
-在这个基础上，再逐步加入 PageIndex-style tree-search tools、agentmemory-style hook capture/consolidation/temporal graph、Graphiti-style temporal KG、A-MEM-style linked notes、GraphRAG-style global reports、Letta-style pinned core memory。
+在这个基础上，再逐步加入 PageIndex-style tree-search tools、agentmemory-style consolidation/temporal graph、Graphiti-style temporal KG、A-MEM-style linked notes、GraphRAG-style global reports、Letta-style pinned core memory。
 
 ---
 
